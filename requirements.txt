@@ -1,0 +1,7 @@
+torch>=2.9
+transformers>=4.46
+gradio>=5.0
+numpy>=1.26
+matplotlib>=3.8
+requests>=2.31
+pytest>=8.0
