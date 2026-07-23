@@ -1,0 +1,47 @@
+# Default behavior for the `publish` workflow. Overridden by CLI-style flags
+# (--platform, --length, --topic, --since, --refresh) passed in natural language
+# or via the /publish command.
+
+platforms:
+  - medium
+  - devto
+  - linkedin
+  - x
+
+length_word_targets:
+  short:
+    min: 800
+    max: 1200
+  standard:
+    min: 1500
+    max: 2500
+  deep-dive:
+    min: 2800
+    max: 4000
+
+x_thread:
+  min_posts: 5
+  max_posts: 8
+  char_limit: 280
+
+devto_defaults:
+  published: false
+  tags: [ai, programming, tutorial, opensource]
+  canonical_url: ""
+  cover_image: ""
+
+diagrams:
+  formats: [architecture, runtime-flow, sequence, data-pipeline, cicd-flow]
+  export_targets: [png, svg]
+
+refresh:
+  # When --refresh is passed, re-run research + extraction even if
+  # research/ and diagrams/ already contain output for this topic.
+  force_research: true
+  force_diagrams: true
+
+evidence:
+  # Fail the workflow (stop before writer skills run) if the researcher
+  # cannot establish a minimal evidence base.
+  minimum_evidence_files: 1
+  require_evidence_for_claims: true

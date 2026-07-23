@@ -1,0 +1,51 @@
+# Summary record for this publishing run.
+generated: 2026-07-21
+target_repo: llm_layer_visualizer
+scope: full repo
+length_mode: standard
+platforms_produced:
+  - medium
+  - devto
+  - linkedin
+  - x
+
+files:
+  medium_article: publishing/output/medium-article.final.md
+  devto_article: publishing/output/devto-article.final.md
+  linkedin_post: publishing/output/linkedin-post.md
+  x_post: publishing/output/x-post.md
+  x_thread: publishing/output/x-thread.md
+
+word_counts:
+  medium_article: 1526
+  devto_article: 1060
+  linkedin_post: 296
+  x_post: 33
+  x_thread: 211
+
+diagrams_included: true
+diagrams:
+  - publishing/diagrams/architecture.mmd
+  - publishing/diagrams/architecture.png
+  - publishing/diagrams/architecture.jpg
+  - publishing/diagrams/runtime-flow.mmd
+  - publishing/diagrams/runtime-flow.png
+  - publishing/diagrams/runtime-flow.jpg
+diagrams_rendered_and_visually_verified: true
+
+evidence_report:
+  path: publishing/review/evidence-report.md
+  blockers: 0
+  warnings: 4
+  notes: 0
+  warnings_are_unresolved_url_placeholders: true
+
+editorial_review:
+  path: publishing/review/editorial-review.md
+  changes_required: false
+  drafts_equal_finals: true
+
+open_author_questions:
+  path: publishing/research/author-questions.md
+  count: 6
+  blocks_publishing: false

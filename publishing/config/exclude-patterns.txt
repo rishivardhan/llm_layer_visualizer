@@ -1,0 +1,18 @@
+# Publishing exclusion file (optional, project-local).
+# One glob pattern per line. Lines starting with # are comments.
+# Combined with .gitignore of the target repository: anything ignored by
+# git OR matched here is never quoted, embedded, or referenced in generated
+# content, even if it is technically readable on disk.
+
+.env
+.env.*
+*.pem
+*.key
+*secret*
+*credential*
+**/node_modules/**
+**/.git/**
+**/dist/**
+**/build/**
+**/*.log
+**/coverage/**

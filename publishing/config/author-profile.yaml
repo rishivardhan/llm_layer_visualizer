@@ -1,0 +1,28 @@
+# Author profile used by all writer skills.
+# Edit this file to change voice, tone, and disclosure defaults across every platform.
+
+author_name: Rishi Vardhan
+voice: first-person
+tone:
+  - technically credible
+  - reflective
+  - practical
+  - approachable
+target_audience:
+  - software engineers
+  - AI engineers
+  - technical leads
+article_length: standard # short | standard | deep-dive
+diagram_style: simple
+code_detail: moderate
+disclose_ai_assistance: true
+preferred_disclosure: >
+  Parts of the implementation and article development were assisted by
+  Claude and GitHub Copilot under my direction, with human review,
+  repository-based verification, testing, and guardrails.
+avoid:
+  - fabricated experiences
+  - unsupported benchmarks
+  - exaggerated claims
+  - generic AI introductions
+  - excessive bullet lists
