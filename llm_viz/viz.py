@@ -237,6 +237,121 @@ def plot_transform_step(step: dict, tokens: list, max_dims: int = TRANSFORM_MAX_
     return fig
 
 
+def plot_gqa_diagram(gqa, title: str = "Grouped-query attention") -> plt.Figure:
+    """Grid showing which query heads share each KV head: one column per
+    query head, colored by its KV-head group index, with the shared KV
+    head labeled below. For num_kv_heads == num_heads (plain MHA) every
+    group has size 1 and each query head gets its own color/column."""
+    n_heads = gqa.num_heads
+    n_kv = gqa.num_kv_heads
+    group_size = gqa.num_kv_groups
+
+    fig, ax = plt.subplots(figsize=(max(4, 0.6 * n_heads), 2.6))
+    cmap = plt.cm.tab20
+    for h in range(n_heads):
+        kv_idx = h // group_size
+        color = cmap((kv_idx % 20) / 20)
+        ax.add_patch(plt.Rectangle((h, 1), 0.9, 0.9, color=color))
+        ax.text(h + 0.45, 1.45, f"Q{h}", ha="center", va="center", fontsize=7, color=_FACE)
+    for k in range(n_kv):
+        color = cmap((k % 20) / 20)
+        cx = (k * group_size) + group_size / 2 - 0.5
+        ax.add_patch(plt.Rectangle((cx, 0), 0.9, 0.9, color=color))
+        ax.text(cx + 0.45, 0.45, f"KV{k}", ha="center", va="center", fontsize=7, color=_FACE)
+
+    ax.set_xlim(-0.2, n_heads + 0.2)
+    ax.set_ylim(-0.2, 2.2)
+    ax.set_xticks([])
+    ax.set_yticks([0.45, 1.45])
+    ax.set_yticklabels(["KV heads", "Query heads"], fontsize=8)
+    ax.set_title(
+        f"{title}: {n_heads} query heads -> {n_kv} KV heads (group size {group_size})", fontsize=9
+    )
+    _style(ax, fig)
+    fig.tight_layout()
+    return fig
+
+
+def plot_rope_rotation(rope, dim_pair: int = 0) -> plt.Figure:
+    """Plot how one (cos, sin) frequency pair of the rotary embedding
+    rotates across sequence positions - the angle `atan2(sin, cos)` at a
+    given frequency index, which is what actually gets applied to a
+    query/key vector's corresponding 2D subspace via `rotate_half`. Lower
+    dim_pair indices rotate faster (higher frequency); higher indices are
+    almost static across a short prompt, which is expected RoPE behaviour."""
+    seq_len, head_dim = rope.cos.shape
+    dim_pair = max(0, min(dim_pair, head_dim // 2 - 1))
+    cos = rope.cos[:, dim_pair]
+    sin = rope.sin[:, dim_pair]
+    angles = np.unwrap(np.arctan2(sin, cos))
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 3.2))
+    ax1.plot(range(seq_len), angles, marker="o", color="#7dd3fc", markersize=4, linewidth=1.5)
+    ax1.set_xlabel("sequence position")
+    ax1.set_ylabel("rotation angle (rad)")
+    ax1.set_title(f"Angle vs. position (freq pair {dim_pair})", fontsize=9)
+
+    ax2.plot(cos, sin, marker="o", color="#f472b6", markersize=4, linewidth=1)
+    for p in range(seq_len):
+        ax2.annotate(str(p), (cos[p], sin[p]), fontsize=6, color=_TEXT)
+    ax2.set_xlim(-1.1, 1.1)
+    ax2.set_ylim(-1.1, 1.1)
+    ax2.set_aspect("equal")
+    ax2.set_xlabel("cos")
+    ax2.set_ylabel("sin")
+    ax2.set_title("Unit-circle position", fontsize=9)
+
+    fig.suptitle(
+        f"RoPE (theta={rope.theta:.0f}, head_dim={rope.head_dim}): rotation applied to "
+        f"Q/K at this frequency pair",
+        color=_TEXT,
+        fontsize=10,
+    )
+    for ax in (ax1, ax2):
+        _style(ax, fig)
+    fig.tight_layout()
+    return fig
+
+
+GATED_MLP_MAX_DIMS = 48  # cap on intermediate dims shown, matching TRANSFORM_MAX_DIMS's intent
+
+
+def plot_gated_mlp(gated_mlp, tokens: list, max_dims: int = GATED_MLP_MAX_DIMS) -> plt.Figure:
+    """Show the gated-MLP path stage by stage: gate_proj -> activation
+    -> elementwise product with up_proj -> down_proj, analogous in style
+    to plot_transform_step's before/after/delta panels."""
+    labels = _short(tokens)
+    n = len(tokens)
+
+    gate = np.asarray(gated_mlp.gate_output)[:, :max_dims]
+    activated = np.asarray(gated_mlp.activated_gate)[:, :max_dims]
+    up = np.asarray(gated_mlp.up_output)[:, :max_dims]
+    product = np.asarray(gated_mlp.gated_product)[:, :max_dims]
+    down = np.asarray(gated_mlp.down_output)[:, :max_dims]
+
+    panels = [
+        (gate, "gate_proj(x)"),
+        (activated, "act_fn(gate_proj(x))"),
+        (up, "up_proj(x)"),
+        (product, "activated * up"),
+        (down, "down_proj(...)"),
+    ]
+    fig, axes = plt.subplots(1, 5, figsize=(16, max(2.4, 0.32 * n + 1.0)))
+    for ax, (mat, title) in zip(axes, panels):
+        lim = max(float(np.abs(mat).max()), 1e-6)
+        im = ax.imshow(mat, aspect="auto", cmap="RdBu_r", vmin=-lim, vmax=lim)
+        ax.set_yticks(range(n))
+        ax.set_yticklabels(labels, fontsize=6)
+        ax.set_xlabel(f"dim (first {mat.shape[1]})", fontsize=6)
+        ax.set_title(title, fontsize=8)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar.ax.tick_params(colors=_TEXT, labelsize=6)
+        _style(ax, fig)
+    fig.suptitle("Gated MLP: gate_proj -> activation -> (x up_proj) -> down_proj", color=_TEXT, fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
 def pipeline_html(run: RunCapture, current_layer: int) -> str:
     """Small inline HTML diagram: Prompt -> Tokens -> Embeddings -> Layer i..N -> LM Head -> Output."""
     def node(label, active=False):

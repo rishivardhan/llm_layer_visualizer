@@ -8,36 +8,55 @@ from __future__ import annotations
 import os
 import time
 
+from dotenv import load_dotenv
+
+load_dotenv()  # picks up HUGGINGFACE_TOKEN from a local .env, if present
+if os.environ.get("HUGGINGFACE_TOKEN") and not os.environ.get("HF_TOKEN"):
+    # huggingface_hub / transformers read HF_TOKEN automatically; this just
+    # lets .env use the more readable HUGGINGFACE_TOKEN name.
+    os.environ["HF_TOKEN"] = os.environ["HUGGINGFACE_TOKEN"]
+
 import gradio as gr
 
 from llm_viz import ollama_client
-from llm_viz.model_runner import SUPPORTED_MODELS, ModelRunner
+from llm_viz.comparison import architecture_metadata_rows, compare_models, final_topk_agreement
+from llm_viz.model_runner import SUPPORTED_MODELS, LowMemoryError, ModelRunner, UnsupportedModelError
 from llm_viz.utils import format_stats
 from llm_viz.viz import (
     TRANSFORM_MAX_DIMS,
     build_transform_steps,
     pipeline_html,
     plot_attention_heatmap,
+    plot_gated_mlp,
+    plot_gqa_diagram,
     plot_hidden_state_evolution,
     plot_most_changed_tokens,
+    plot_rope_rotation,
     plot_topk_tokens,
     plot_transform_step,
     transform_step_description,
 )
 
 DEFAULT_MODEL = "distilgpt2"
+DEFAULT_COMPARISON_MODEL_A = "distilgpt2"
+DEFAULT_COMPARISON_MODEL_B = "Qwen/Qwen2.5-0.5B"
 RAW_DIMS_SHOWN = 16  # cap raw-tensor table width to keep it readable/light
 
-_runner_cache: dict[str, ModelRunner] = {}
+# Keyed by (model_name, load_in_4bit) so toggling quantization doesn't
+# silently reuse a differently-loaded model under the same name.
+_runner_cache: dict[tuple, ModelRunner] = {}
 
 
-def get_runner(model_name: str) -> ModelRunner:
-    if model_name not in _runner_cache:
+def get_runner(model_name: str, load_in_4bit: bool = False) -> ModelRunner:
+    key = (model_name, bool(load_in_4bit))
+    if key not in _runner_cache:
         try:
-            _runner_cache[model_name] = ModelRunner(model_name)
+            _runner_cache[key] = ModelRunner(model_name, load_in_4bit=load_in_4bit)
+        except (UnsupportedModelError, LowMemoryError) as e:
+            raise gr.Error(str(e)) from e
         except Exception as e:  # noqa: BLE001 - surface any load failure to the UI
             raise gr.Error(f"Could not load model '{model_name}': {e}") from e
-    return _runner_cache[model_name]
+    return _runner_cache[key]
 
 
 def token_choice_label(i: int, tok: str) -> str:
@@ -58,12 +77,14 @@ def head_choices(num_heads: int) -> list:
 # ---------------------------------------------------------------------- #
 # Core callbacks (Layer Inspector tab - transformers models, full internals)
 # ---------------------------------------------------------------------- #
-def on_analyze(prompt, model_name, top_k):
+def on_analyze(prompt, model_name, top_k, load_in_4bit):
     if not prompt or not prompt.strip():
         raise gr.Error("Enter a non-empty prompt first.")
-    runner = get_runner(model_name)
+    runner = get_runner(model_name, load_in_4bit=bool(load_in_4bit))
     try:
         run = runner.analyze(prompt, top_k=int(top_k))
+    except LowMemoryError as e:
+        raise gr.Error(str(e)) from e
     except Exception as e:  # noqa: BLE001
         raise gr.Error(f"Forward pass failed: {e}") from e
 
@@ -71,6 +92,7 @@ def on_analyze(prompt, model_name, top_k):
     token_choices = [token_choice_label(i, t) for i, t in enumerate(run.tokens)]
     heads = head_choices(run.num_heads)
     n_transform_steps = 2 * n_layers + 1
+    is_qwen2 = runner.arch.name == "qwen2"
 
     return (
         run,
@@ -80,7 +102,30 @@ def on_analyze(prompt, model_name, top_k):
         pipeline_html(run, 0),
         f"Tokenized into {len(run.tokens)} tokens: " + " | ".join(t.strip() or "·" for t in run.tokens),
         gr.update(minimum=0, maximum=max(n_transform_steps - 1, 0), value=0, interactive=True),
+        gr.update(visible=is_qwen2),
     )
+
+
+def render_qwen2_internals(run, layer_choice):
+    """Populate the Qwen2-only accordion (GQA diagram, RoPE plot, gated-MLP
+    panel) for the currently-selected layer. Returns empty updates for
+    GPT-2 runs (or no run yet) so the accordion just shows nothing rather
+    than stale data from a previous Qwen2 run."""
+    empty = gr.update(value=None)
+    if run is None or not run.layers:
+        return empty, empty, empty
+
+    layer_idx = int(layer_choice or 0)
+    layer_idx = max(0, min(layer_idx, len(run.layers) - 1))
+    layer = run.layers[layer_idx]
+
+    if layer.gqa is None or run.rope is None or layer.gated_mlp is None:
+        return empty, empty, empty
+
+    gqa_fig = plot_gqa_diagram(layer.gqa, title=f"Layer {layer_idx} grouped-query attention")
+    rope_fig = plot_rope_rotation(run.rope, dim_pair=0)
+    mlp_fig = plot_gated_mlp(layer.gated_mlp, run.tokens)
+    return gqa_fig, rope_fig, mlp_fig
 
 
 def render_layer(run, layer_choice, token_choice, head_choice, show_raw):
@@ -227,8 +272,57 @@ def do_generate(prompt, model_name, max_new_tokens, do_sample, temperature, spee
             raise gr.Error("Generation produced no tokens.")
     except gr.Error:
         raise
+    except LowMemoryError as e:
+        raise gr.Error(str(e)) from e
     except Exception as e:  # noqa: BLE001
         raise gr.Error(f"Generation failed: {e}") from e
+
+
+# ---------------------------------------------------------------------- #
+# Model Comparison tab
+# ---------------------------------------------------------------------- #
+def do_compare(prompt, model_a_name, model_b_name):
+    if not prompt or not prompt.strip():
+        raise gr.Error("Enter a non-empty prompt first.")
+    runner_a = get_runner(model_a_name)
+    runner_b = get_runner(model_b_name)
+    try:
+        result = compare_models(prompt, runner_a, runner_b)
+    except LowMemoryError as e:
+        raise gr.Error(str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise gr.Error(f"Comparison failed: {e}") from e
+
+    rows = architecture_metadata_rows(runner_a, runner_b)
+    agreement = final_topk_agreement(result)
+
+    summary = (
+        f"**{model_a_name}**: {result.latency_a:.3f}s, "
+        f"{result.peak_memory_a / 1e6:.1f} MB peak  |  "
+        f"**{model_b_name}**: {result.latency_b:.3f}s, "
+        f"{result.peak_memory_b / 1e6:.1f} MB peak\n\n"
+        f"Final-position top-k token overlap (by decoded string, not token id, since the "
+        f"two models use different tokenizers): **{agreement:.0%}**"
+    )
+
+    tokens_a_md = "**Model A tokens:** " + " | ".join(t.strip() or "·" for t in result.run_a.tokens)
+    tokens_b_md = "**Model B tokens:** " + " | ".join(t.strip() or "·" for t in result.run_b.tokens)
+
+    topk_a_fig = plot_topk_tokens(result.run_a.final_topk, f"{model_a_name}: final top-k")
+    topk_b_fig = plot_topk_tokens(result.run_b.final_topk, f"{model_b_name}: final top-k")
+    evo_a_fig = plot_hidden_state_evolution(result.run_a, len(result.run_a.tokens) - 1)
+    evo_b_fig = plot_hidden_state_evolution(result.run_b, len(result.run_b.tokens) - 1)
+
+    return (
+        summary,
+        rows,
+        tokens_a_md,
+        tokens_b_md,
+        topk_a_fig,
+        topk_b_fig,
+        evo_a_fig,
+        evo_b_fig,
+    )
 
 
 # ---------------------------------------------------------------------- #
@@ -331,6 +425,10 @@ def build_app() -> gr.Blocks:
                 with gr.Row():
                     model_dd = gr.Dropdown(SUPPORTED_MODELS, value=DEFAULT_MODEL, label="Model")
                     top_k_slider = gr.Slider(1, 10, value=5, step=1, label="Top-k predictions to show")
+                load_4bit_cb = gr.Checkbox(
+                    value=False,
+                    label="Load in 4-bit (requires CUDA GPU + bitsandbytes; off by default)",
+                )
 
                 prompt_box = gr.Textbox(
                     label="Prompt", value="The capital of France is", lines=2, placeholder="Type a prompt…"
@@ -390,6 +488,22 @@ def build_app() -> gr.Blocks:
                     transform_plot = gr.Plot(label="Residual stream: before / after / change")
                     transform_desc = gr.Textbox(label="What just happened", lines=3, interactive=False)
 
+                with gr.Accordion(
+                    "🧩 Qwen2 internals (GQA / RoPE / gated MLP)", open=False, visible=False
+                ) as qwen2_accordion:
+                    gr.Markdown(
+                        "Qwen2-specific structure GPT-2 doesn't have: **grouped-query attention** "
+                        "(fewer key/value heads than query heads, shared in groups), **RoPE** "
+                        "(rotary position embeddings applied to queries/keys instead of learned "
+                        "positional embeddings), and a **gated MLP** "
+                        "(`down_proj(act_fn(gate_proj(x)) * up_proj(x))` instead of a single dense "
+                        "MLP). This section only appears for Qwen2-family models."
+                    )
+                    with gr.Row():
+                        qwen2_gqa_plot = gr.Plot(label="Grouped-query attention (this layer)")
+                        qwen2_rope_plot = gr.Plot(label="RoPE rotation (frequency pair 0, whole prompt)")
+                    qwen2_mlp_plot = gr.Plot(label="Gated MLP path (this layer)")
+
                 gr.Markdown("## Live generation")
                 with gr.Row():
                     max_new_tokens_slider = gr.Slider(1, 60, value=15, step=1, label="Max new tokens")
@@ -412,10 +526,12 @@ def build_app() -> gr.Blocks:
                 layer_inputs = [run_state, layer_slider, token_dd, head_dd, raw_toggle]
                 transform_outputs = [transform_plot, transform_desc, transform_label]
                 transform_inputs = [run_state, transform_step_slider]
+                qwen2_outputs = [qwen2_gqa_plot, qwen2_rope_plot, qwen2_mlp_plot]
+                qwen2_inputs = [run_state, layer_slider]
 
                 analyze_btn.click(
                     fn=on_analyze,
-                    inputs=[prompt_box, model_dd, top_k_slider],
+                    inputs=[prompt_box, model_dd, top_k_slider, load_4bit_cb],
                     outputs=[
                         run_state,
                         layer_slider,
@@ -424,12 +540,15 @@ def build_app() -> gr.Blocks:
                         pipeline_view,
                         token_summary,
                         transform_step_slider,
+                        qwen2_accordion,
                     ],
                 ).then(fn=render_layer, inputs=layer_inputs, outputs=layer_outputs).then(
                     fn=render_transform_step, inputs=transform_inputs, outputs=transform_outputs
-                )
+                ).then(fn=render_qwen2_internals, inputs=qwen2_inputs, outputs=qwen2_outputs)
 
-                layer_slider.change(fn=render_layer, inputs=layer_inputs, outputs=layer_outputs)
+                layer_slider.change(fn=render_layer, inputs=layer_inputs, outputs=layer_outputs).then(
+                    fn=render_qwen2_internals, inputs=qwen2_inputs, outputs=qwen2_outputs
+                )
                 token_dd.change(fn=render_layer, inputs=layer_inputs, outputs=layer_outputs)
                 head_dd.change(fn=render_layer, inputs=layer_inputs, outputs=layer_outputs)
                 raw_toggle.change(fn=render_layer, inputs=layer_inputs, outputs=layer_outputs)
@@ -485,6 +604,55 @@ def build_app() -> gr.Blocks:
                     outputs=[run_state, generated_box, layer_slider, token_dd, transform_step_slider],
                 ).then(fn=render_layer, inputs=layer_inputs, outputs=layer_outputs).then(
                     fn=render_transform_step, inputs=transform_inputs, outputs=transform_outputs
+                ).then(fn=render_qwen2_internals, inputs=qwen2_inputs, outputs=qwen2_outputs)
+
+            with gr.Tab("⚖️ Model Comparison"):
+                gr.Markdown(
+                    "Run one prompt through a GPT-2-family model and a Qwen2-family model "
+                    "side by side: tokenization, architecture metadata, top-token predictions "
+                    "per layer, and timing/memory. Reuses the same model cache as the Layer "
+                    "Inspector tab, so a model already loaded there won't be reloaded here."
+                )
+                with gr.Row():
+                    compare_model_a_dd = gr.Dropdown(
+                        SUPPORTED_MODELS, value=DEFAULT_COMPARISON_MODEL_A, label="Model A (GPT-2 family)"
+                    )
+                    compare_model_b_dd = gr.Dropdown(
+                        SUPPORTED_MODELS, value=DEFAULT_COMPARISON_MODEL_B, label="Model B (Qwen2 family)"
+                    )
+                compare_prompt_box = gr.Textbox(
+                    label="Prompt", value="The capital of France is", lines=2, placeholder="Type a prompt…"
+                )
+                compare_btn = gr.Button("Compare ▸", variant="primary")
+
+                compare_summary_md = gr.Markdown()
+                compare_metadata_df = gr.Dataframe(
+                    label="Architecture metadata", headers=["Metric", "Model A", "Model B"], interactive=False
+                )
+                with gr.Row():
+                    compare_tokens_a_md = gr.Markdown(label="Model A tokens")
+                    compare_tokens_b_md = gr.Markdown(label="Model B tokens")
+                with gr.Row():
+                    compare_topk_a_plot = gr.Plot(label="Model A: final-position top-k predictions")
+                    compare_topk_b_plot = gr.Plot(label="Model B: final-position top-k predictions")
+                with gr.Row():
+                    compare_evo_a_plot = gr.Plot(label="Model A: hidden-state evolution (last token)")
+                    compare_evo_b_plot = gr.Plot(label="Model B: hidden-state evolution (last token)")
+
+                # -- wiring (Model Comparison) --------------------------------
+                compare_btn.click(
+                    fn=do_compare,
+                    inputs=[compare_prompt_box, compare_model_a_dd, compare_model_b_dd],
+                    outputs=[
+                        compare_summary_md,
+                        compare_metadata_df,
+                        compare_tokens_a_md,
+                        compare_tokens_b_md,
+                        compare_topk_a_plot,
+                        compare_topk_b_plot,
+                        compare_evo_a_plot,
+                        compare_evo_b_plot,
+                    ],
                 )
 
             with gr.Tab("🦙 Ollama Quick Test"):

@@ -5,3 +5,11 @@ numpy>=1.26
 matplotlib>=3.8
 requests>=2.31
 pytest>=8.0
+
+# Optional extra, NOT installed by default: enables the "Load in 4-bit"
+# checkbox in the Layer Inspector tab (BitsAndBytesConfig). Requires a CUDA
+# GPU; there are no general Windows/CPU wheels for bitsandbytes, so it is
+# deliberately not a hard dependency here. Install manually if you want it:
+#   pip install bitsandbytes
+# bitsandbytes>=0.43
+python-dotenv>=1.0

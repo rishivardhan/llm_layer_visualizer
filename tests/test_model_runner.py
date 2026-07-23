@@ -10,12 +10,15 @@ just by adding its tiny checkpoint to that list, not by writing new tests.
 import numpy as np
 import pytest
 
+from llm_viz.architectures import Qwen2Adapter
 from llm_viz.model_runner import ModelRunner, UnsupportedModelError
 
 TINY_MODELS = {
     "gpt2": "sshleifer/tiny-gpt2",
     "qwen2": "yujiepan/qwen2-tiny-random",
 }
+
+QWEN2_TINY_MODEL = TINY_MODELS["qwen2"]
 
 
 @pytest.fixture(scope="module", params=list(TINY_MODELS.values()), ids=list(TINY_MODELS.keys()))
@@ -25,6 +28,14 @@ def runner(request):
         return ModelRunner(model_name)
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"could not load {model_name} (likely no network): {e}")
+
+
+@pytest.fixture(scope="module")
+def qwen2_runner():
+    try:
+        return ModelRunner(QWEN2_TINY_MODEL)
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"could not load {QWEN2_TINY_MODEL} (likely no network): {e}")
 
 
 def test_analyze_produces_one_layercapture_per_block(runner):
@@ -92,3 +103,64 @@ def test_unsupported_model_raises():
 def test_runner_picks_matching_architecture(runner):
     expected = "gpt2" if "gpt2" in runner.model_name else "qwen2"
     assert runner.arch.name == expected
+
+
+# ------------------------------------------------------------------------ #
+# Qwen2-only: GQA metadata, RoPE capture, gated-MLP capture. GPT-2 has none
+# of this structure, so these run only against the tiny Qwen2 checkpoint
+# rather than being parametrized across TINY_MODELS.
+# ------------------------------------------------------------------------ #
+def test_qwen2_runner_uses_qwen2_adapter(qwen2_runner):
+    assert isinstance(qwen2_runner.arch, Qwen2Adapter)
+
+
+def test_qwen2_gqa_capture_present_and_consistent(qwen2_runner):
+    run = qwen2_runner.analyze("hello world")
+    for layer in run.layers:
+        assert layer.gqa is not None
+        assert layer.gqa.num_heads == qwen2_runner.num_heads
+        assert layer.gqa.num_kv_heads == qwen2_runner.arch.get_num_kv_heads(qwen2_runner.model.config)
+        assert layer.gqa.num_kv_groups == layer.gqa.num_heads // layer.gqa.num_kv_heads
+
+
+def test_qwen2_gqa_num_kv_heads_le_num_heads(qwen2_runner):
+    run = qwen2_runner.analyze("hello world")
+    layer = run.layers[0]
+    assert layer.gqa.num_kv_heads <= layer.gqa.num_heads
+
+
+def test_qwen2_rope_capture_present_with_expected_shape(qwen2_runner):
+    run = qwen2_runner.analyze("The quick brown fox")
+    seq_len = len(run.tokens)
+    head_dim = qwen2_runner.arch.get_head_dim(qwen2_runner.model.config)
+    assert run.rope is not None
+    assert run.rope.cos.shape == (seq_len, head_dim)
+    assert run.rope.sin.shape == (seq_len, head_dim)
+    assert run.rope.theta > 0
+
+
+def test_qwen2_rope_cos_sin_are_unit_circle(qwen2_runner):
+    run = qwen2_runner.analyze("hello world")
+    norm_sq = run.rope.cos**2 + run.rope.sin**2
+    assert np.allclose(norm_sq, 1.0, atol=1e-3)
+
+
+def test_qwen2_gated_mlp_capture_matches_formula(qwen2_runner):
+    run = qwen2_runner.analyze("hello world")
+    for layer in run.layers:
+        gm = layer.gated_mlp
+        assert gm is not None
+        expected_product = gm.activated_gate * gm.up_output
+        assert np.allclose(gm.gated_product, expected_product, atol=1e-4)
+        assert gm.down_output.shape == layer.mlp_output.shape
+        assert np.allclose(gm.down_output, layer.mlp_output, atol=1e-4)
+
+
+def test_gpt2_runs_have_no_qwen2_specific_captures(runner):
+    if runner.arch.name != "gpt2":
+        pytest.skip("gpt2-only check")
+    run = runner.analyze("hello world")
+    assert run.rope is None
+    for layer in run.layers:
+        assert layer.gqa is None
+        assert layer.gated_mlp is None

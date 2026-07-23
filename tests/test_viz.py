@@ -3,13 +3,16 @@ import numpy as np
 
 matplotlib.use("Agg")
 
-from llm_viz.state import LayerCapture, RunCapture, TensorStats, TokenPrediction
+from llm_viz.state import GatedMlpCapture, GqaCapture, LayerCapture, RopeCapture, RunCapture, TensorStats, TokenPrediction
 from llm_viz.viz import (
     build_transform_steps,
     pipeline_html,
     plot_attention_heatmap,
+    plot_gated_mlp,
+    plot_gqa_diagram,
     plot_hidden_state_evolution,
     plot_most_changed_tokens,
+    plot_rope_rotation,
     plot_topk_tokens,
     plot_transform_step,
     transform_step_description,
@@ -128,6 +131,48 @@ def test_plot_transform_step_runs_for_every_step():
     for step in build_transform_steps(run):
         fig = plot_transform_step(step, run.tokens)
         assert fig is not None
+
+
+def test_plot_gqa_diagram_runs():
+    gqa = GqaCapture(num_heads=8, num_kv_heads=2, num_kv_groups=4)
+    fig = plot_gqa_diagram(gqa)
+    assert fig is not None
+
+
+def test_plot_gqa_diagram_runs_for_plain_mha():
+    gqa = GqaCapture(num_heads=4, num_kv_heads=4, num_kv_groups=1)
+    fig = plot_gqa_diagram(gqa)
+    assert fig is not None
+
+
+def test_plot_rope_rotation_runs():
+    seq_len, head_dim = 5, 8
+    positions = np.arange(seq_len)[:, None]
+    freqs = 1.0 / (10000.0 ** (np.arange(0, head_dim, 2) / head_dim))
+    angles = positions * freqs
+    angles = np.concatenate([angles, angles], axis=-1)
+    rope = RopeCapture(
+        cos=np.cos(angles).astype(np.float32),
+        sin=np.sin(angles).astype(np.float32),
+        theta=10000.0,
+        head_dim=head_dim,
+    )
+    fig = plot_rope_rotation(rope, dim_pair=0)
+    assert fig is not None
+
+
+def test_plot_gated_mlp_runs():
+    seq_len, intermediate, hidden = 3, 6, 4
+    gate = np.random.randn(seq_len, intermediate).astype(np.float32)
+    up = np.random.randn(seq_len, intermediate).astype(np.float32)
+    activated = gate * (1 / (1 + np.exp(-gate)))  # silu-ish, doesn't need to be exact for a smoke test
+    product = activated * up
+    down = np.random.randn(seq_len, hidden).astype(np.float32)
+    gated_mlp = GatedMlpCapture(
+        gate_output=gate, up_output=up, activated_gate=activated, gated_product=product, down_output=down
+    )
+    fig = plot_gated_mlp(gated_mlp, [f"tok{i}" for i in range(seq_len)])
+    assert fig is not None
 
 
 def test_pipeline_html_contains_layer_markers():

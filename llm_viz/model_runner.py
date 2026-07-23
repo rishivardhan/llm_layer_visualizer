@@ -15,8 +15,9 @@ Design notes:
   * Where a decoder block's attention/MLP submodules actually live, and a
     few config field names, differ by model family - that's the only
     architecture-specific part, and it's isolated in
-    `llm_viz.architectures.Architecture` rather than scattered through this
-    file. Adding a new family means registering one `Architecture` there.
+    `llm_viz.architectures.ArchitectureAdapter` rather than scattered
+    through this file. Adding a new family means registering one
+    `ArchitectureAdapter` subclass there.
   * Everything runs on CPU or CUDA depending on availability; no cloud
     calls are made anywhere in this module.
 """
@@ -28,8 +29,16 @@ from typing import Iterator, Optional
 import numpy as np
 import torch
 
-from .architectures import UnsupportedModelError, get_architecture
-from .state import LayerCapture, RunCapture, TensorStats, TokenPrediction
+from .architectures import Qwen2Adapter, UnsupportedModelError, get_architecture
+from .state import (
+    GatedMlpCapture,
+    GqaCapture,
+    LayerCapture,
+    RopeCapture,
+    RunCapture,
+    TensorStats,
+    TokenPrediction,
+)
 from .utils import (
     clean_token,
     downcast,
@@ -37,6 +46,37 @@ from .utils import (
     per_token_delta_norms,
     softmax_topk,
 )
+
+
+class LowMemoryError(RuntimeError):
+    """Raised when model loading or a forward pass fails due to running
+    out of memory (CPU RAM or CUDA VRAM), instead of letting the raw
+    MemoryError/CUDA OOM/RuntimeError propagate as a stack trace."""
+
+
+_OOM_MESSAGE_MARKERS = ("out of memory", "cuda error: out of memory", "can't allocate memory")
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(marker in msg for marker in _OOM_MESSAGE_MARKERS)
+    return False
+
+
+def _reraise_if_oom(exc: Exception, context: str):
+    if _is_oom_error(exc):
+        raise LowMemoryError(
+            f"Ran out of memory while {context}. Try a smaller model, a shorter "
+            f"prompt, or enable 4-bit quantization (requires a CUDA GPU and the "
+            f"bitsandbytes package)."
+        ) from exc
+    raise
 
 # Small, CPU-friendly, publicly available checkpoints across the
 # architectures registered in llm_viz.architectures.
@@ -48,27 +88,65 @@ SUPPORTED_MODELS = [
     "Qwen/Qwen2.5-Coder-1.5B",
 ]
 
-__all__ = ["SUPPORTED_MODELS", "ModelRunner", "UnsupportedModelError"]
+__all__ = ["SUPPORTED_MODELS", "ModelRunner", "UnsupportedModelError", "LowMemoryError"]
 
 
 class ModelRunner:
-    def __init__(self, model_name: str = "distilgpt2", device: Optional[str] = None):
+    def __init__(
+        self,
+        model_name: str = "distilgpt2",
+        device: Optional[str] = None,
+        load_in_4bit: bool = False,
+    ):
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.model_name = model_name
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.load_in_4bit = load_in_4bit
         self._lock = threading.Lock()
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        # "eager" attention is required to get real attention-probability
-        # tensors back; sdpa/flash implementations silently drop them even
-        # when output_attentions=True. float32 avoids both bf16-on-CPU slowness
-        # and bf16 tensors that torch.Tensor.numpy() can't convert directly.
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_name, attn_implementation="eager", dtype=torch.float32
-        )
+        try:
+            if load_in_4bit:
+                # Optional path: bitsandbytes has no CPU/Windows wheels in
+                # general, so it's imported only here, never at module
+                # import time - requirements.txt lists it as an optional
+                # extra, not a hard dependency.
+                if self.device != "cuda":
+                    raise RuntimeError(
+                        "4-bit quantization requires a CUDA GPU; the current device is "
+                        f"'{self.device}'."
+                    )
+                try:
+                    from transformers import BitsAndBytesConfig
+                except ImportError as e:
+                    raise RuntimeError(
+                        "4-bit quantization requires the optional 'bitsandbytes' package, "
+                        "which isn't installed. Install it (CUDA-only) or leave the "
+                        "'Load in 4-bit' option off."
+                    ) from e
+                quant_config = BitsAndBytesConfig(load_in_4bit=True)
+                # "eager" attention is required to get real attention-probability
+                # tensors back; sdpa/flash implementations silently drop them even
+                # when output_attentions=True.
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_name, attn_implementation="eager", quantization_config=quant_config
+                )
+            else:
+                # float32 avoids both bf16-on-CPU slowness and bf16 tensors
+                # that torch.Tensor.numpy() can't convert directly.
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_name, attn_implementation="eager", dtype=torch.float32
+                )
+        except Exception as e:  # noqa: BLE001 - re-raised as LowMemoryError only if it's actually OOM
+            _reraise_if_oom(e, f"loading model '{model_name}'")
+
         self.model.eval()
-        self.model.to(self.device)
+        if not load_in_4bit:
+            # A bitsandbytes-quantized model is already placed on its
+            # target device by from_pretrained; calling .to() on it again
+            # raises.
+            self.model.to(self.device)
 
         # Raises UnsupportedModelError if this model's architecture isn't
         # registered - see llm_viz/architectures.py.
@@ -87,7 +165,14 @@ class ModelRunner:
         """Attach read-only forward hooks on each block's attention and MLP
         submodules (as located by the architecture adapter). Returns
         (captured_dict, handles); caller must remove the handles when
-        done."""
+        done.
+
+        For Qwen2 specifically, also hooks each MLP's gate_proj/up_proj
+        (down_proj's output is already captured by the generic MLP hook
+        above) and the model-level rotary embedding module, so the caller
+        can build GatedMlpCapture/RopeCapture. This is purely additive -
+        GPT-2 (and any future non-Qwen2 architecture) attaches none of
+        these extra hooks."""
         captured = {"attn_output": {}, "mlp_output": {}}
         handles = []
 
@@ -107,6 +192,35 @@ class ModelRunner:
             handles.append(self.arch.get_attn(block).register_forward_hook(make_attn_hook(i)))
             handles.append(self.arch.get_mlp(block).register_forward_hook(make_mlp_hook(i)))
 
+        if isinstance(self.arch, Qwen2Adapter):
+            captured["gate_output"] = {}
+            captured["up_output"] = {}
+            captured["rope"] = {}
+
+            def make_gate_hook(i):
+                def hook(module, inp, out):
+                    captured["gate_output"][i] = out.detach().to("cpu")
+                return hook
+
+            def make_up_hook(i):
+                def hook(module, inp, out):
+                    captured["up_output"][i] = out.detach().to("cpu")
+                return hook
+
+            def rope_hook(module, inp, out):
+                cos, sin = out
+                captured["rope"]["cos"] = cos.detach().to("cpu")
+                captured["rope"]["sin"] = sin.detach().to("cpu")
+
+            for i, block in enumerate(self.blocks):
+                mlp = self.arch.get_mlp(block)
+                handles.append(self.arch.get_gate_proj(mlp).register_forward_hook(make_gate_hook(i)))
+                handles.append(self.arch.get_up_proj(mlp).register_forward_hook(make_up_hook(i)))
+
+            rotary_emb = getattr(self.model.model, "rotary_emb", None)
+            if rotary_emb is not None:
+                handles.append(rotary_emb.register_forward_hook(rope_hook))
+
         return captured, handles
 
     # ------------------------------------------------------------------ #
@@ -122,12 +236,15 @@ class ModelRunner:
 
         captured, handles = self._register_hooks()
         try:
-            with self._lock:
-                outputs = self.model(
-                    input_ids=input_ids,
-                    output_hidden_states=True,
-                    output_attentions=True,
-                )
+            try:
+                with self._lock:
+                    outputs = self.model(
+                        input_ids=input_ids,
+                        output_hidden_states=True,
+                        output_attentions=True,
+                    )
+            except Exception as e:  # noqa: BLE001 - re-raised as LowMemoryError only if it's actually OOM
+                _reraise_if_oom(e, "running the forward pass")
         finally:
             for h in handles:
                 h.remove()
@@ -143,6 +260,17 @@ class ModelRunner:
 
         final_norm = self.arch.get_final_norm(self.model)
         lm_head = self.arch.get_lm_head(self.model)
+
+        is_qwen2 = isinstance(self.arch, Qwen2Adapter)
+        rope_capture = None
+        if is_qwen2 and "cos" in captured.get("rope", {}):
+            head_dim = self.arch.get_head_dim(self.model.config)
+            rope_capture = RopeCapture(
+                cos=downcast(captured["rope"]["cos"][0].numpy()),
+                sin=downcast(captured["rope"]["sin"][0].numpy()),
+                theta=self.arch.get_rope_theta(self.model.config),
+                head_dim=head_dim,
+            )
 
         layers = []
         for i in range(self.num_layers):
@@ -160,6 +288,32 @@ class ModelRunner:
             layer_logits = lm_head(final_norm(h_out_t))[-1].to("cpu").float().numpy()
             topk = softmax_topk(layer_logits, self.tokenizer, k=top_k)
             topk_preds = [TokenPrediction(t, p, tid) for tid, t, p in topk]
+
+            gated_mlp = None
+            gqa = None
+            if is_qwen2:
+                mlp = self.arch.get_mlp(self.blocks[i])
+                act_fn = self.arch.get_activation_fn(mlp)
+                gate_out = captured["gate_output"][i][0].numpy()
+                up_out = captured["up_output"][i][0].numpy()
+                # Recompute the intermediate activation/product in numpy
+                # from the hooked gate_proj/up_proj outputs, rather than a
+                # forward-pre-hook on down_proj, using the exact formula in
+                # Qwen2MLP.forward: down_proj(act_fn(gate_proj(x)) * up_proj(x)).
+                activated_gate = act_fn(torch.from_numpy(gate_out)).numpy()
+                gated_product = activated_gate * up_out
+                gated_mlp = GatedMlpCapture(
+                    gate_output=downcast(gate_out),
+                    up_output=downcast(up_out),
+                    activated_gate=downcast(activated_gate),
+                    gated_product=downcast(gated_product),
+                    down_output=mlp_out,
+                )
+                gqa = GqaCapture(
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.arch.get_num_kv_heads(self.model.config),
+                    num_kv_groups=self.arch.get_num_kv_groups(self.model.config),
+                )
 
             changed_idx = most_changed_indices(delta, top_n=min(3, seq_len))
             changed_desc = ", ".join(f"'{tokens[j]}' (Δ={delta[j]:.2f})" for j in changed_idx)
@@ -186,6 +340,8 @@ class ModelRunner:
                     token_change_norms=downcast(delta),
                     topk_tokens=topk_preds,
                     explanation=explanation,
+                    gated_mlp=gated_mlp,
+                    gqa=gqa,
                 )
             )
 
@@ -206,6 +362,7 @@ class ModelRunner:
             num_heads=self.num_heads,
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size,
+            rope=rope_capture,
         )
 
     def analyze(self, prompt: str, top_k: int = 5) -> RunCapture:
